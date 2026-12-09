@@ -3,8 +3,9 @@
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
 #include <BleCompositeHID.h>
-#include <GamepadDevice.h>
+#include <KeyboardDevice.h>
 #include <MouseDevice.h>
+#include <GamepadDevice.h>
 
 #define LARGURA_TELA 128
 #define ALTURA_TELA 64
@@ -22,25 +23,29 @@ const int AXIS_MIN = 0;
 const int AXIS_MAX = 32767;
 const int AXIS_CENTRO = (AXIS_MIN + AXIS_MAX) / 2;
 
-// botoes de acao - se der, 4
 const int NUM_BTN = 4;
 const int btnPins[NUM_BTN]  = {18, 19, 16, 17};
 const int btnCodes[NUM_BTN] = {1, 2, 3, 4};
 
 Adafruit_SSD1306 display(LARGURA_TELA, ALTURA_TELA, &Wire, -1);
 
-BleCompositeHID compositeHID("Multipad", "Maker", 100);
+BleCompositeHID compositeHID("Multipad", "CF-SMD", 100);
 GamepadDevice* gamepad;
 MouseDevice*   mouse;
 
 char modoAtual = 'G';
 bool ultimoEstadoBtn = HIGH;
 unsigned long ultimoDebounce = 0;
+unsigned long ultimaAtualizacaoTela = 0;
 
 int centroX = ADC_MAX / 2;
 int centroY = ADC_MAX / 2;
 
-bool mouseClicando[2] = {false, false};
+bool mouseClicando[3] = {false, false, false};
+
+// controle dos estados
+int ultEixoX = 0, ultEixoY = 0;
+uint8_t ultBotoesMask = 0;
 
 int lerCentro(int pino) {
   long soma = 0;
@@ -69,7 +74,11 @@ void soltarTudo() {
 
   mouse->mouseRelease(MOUSE_LOGICAL_LEFT_BUTTON);
   mouse->mouseRelease(MOUSE_LOGICAL_RIGHT_BUTTON);
-  mouseClicando[0] = mouseClicando[1] = false;
+  mouse->mouseRelease(MOUSE_LOGICAL_MIDDLE_BUTTON);
+  mouse->sendMouseReport();
+  
+  mouseClicando[0] = mouseClicando[1] = mouseClicando[2] = false;
+  ultBotoesMask = 0;
 }
 
 void definirModo(char novo) {
@@ -106,6 +115,7 @@ void atualizarTela(int x, int y, bool conectado) {
 void setup() {
   Serial.begin(115200);
   Wire.begin(PIN_SDA, PIN_SCL);
+  Wire.setClock(400000);
 
   pinMode(BTN_MODO, INPUT_PULLUP);
   for (int i = 0; i < NUM_BTN; i++) pinMode(btnPins[i], INPUT_PULLUP);
@@ -124,7 +134,6 @@ void setup() {
   centroX = lerCentro(AXIS1_PIN);
   centroY = lerCentro(AXIS2_PIN);
 
-  // gamepad + mouse no mesmo dispositivo BLE
   GamepadConfiguration cfg;
   cfg.setButtonCount(NUM_BTN);
   gamepad = new GamepadDevice(cfg);
@@ -136,13 +145,12 @@ void setup() {
 }
 
 void loop() {
-  // debug
   if (Serial.available() > 0) {
     char cmd = toupper(Serial.read());
     if (cmd == 'M' || cmd == 'G') definirModo(cmd);
   }
 
-  // troca de modos
+  // troca de estados do gamepad -> mouse
   bool estadoBtn = digitalRead(BTN_MODO);
   if (ultimoEstadoBtn == HIGH && estadoBtn == LOW &&
       millis() - ultimoDebounce > 200) {
@@ -157,30 +165,66 @@ void loop() {
 
   if (conectado) {
     if (modoAtual == 'G') {
+      uint8_t botoesMask = 0;
       for (int i = 0; i < NUM_BTN; i++) {
-        if (digitalRead(btnPins[i]) == LOW) gamepad->press(btnCodes[i]);
-        else gamepad->release(btnCodes[i]);
+        bool apertado = (digitalRead(btnPins[i]) == LOW);
+        if (apertado) {
+          gamepad->press(btnCodes[i]);
+          botoesMask |= (1 << i);
+        } else {
+          gamepad->release(btnCodes[i]);
+        }
       }
-      gamepad->setLeftThumb(map(eixoX, -127, 127, AXIS_MIN, AXIS_MAX),
-                            map(eixoY, -127, 127, AXIS_MIN, AXIS_MAX));
-      gamepad->sendGamepadReport();
+
+      if (eixoX != ultEixoX || eixoY != ultEixoY || botoesMask != ultBotoesMask) {
+        gamepad->setLeftThumb(map(eixoX, -127, 127, AXIS_MIN, AXIS_MAX),
+                              map(eixoY, -127, 127, AXIS_MIN, AXIS_MAX));
+        gamepad->sendGamepadReport();
+        ultEixoX = eixoX;
+        ultEixoY = eixoY;
+        ultBotoesMask = botoesMask;
+      }
     } else {
-      // sensib. do mouse
+      bool atualizarMouse = false;
       int dx = eixoX / 8;
       int dy = eixoY / 8;
-      if (dx || dy) mouse->mouseMove(dx, dy);
+      if (dx || dy) {
+        mouse->mouseMove(dx, dy);
+        atualizarMouse = true;
+      }
 
-      const uint8_t botoesMouse[2] = {MOUSE_LOGICAL_LEFT_BUTTON,
-                                      MOUSE_LOGICAL_RIGHT_BUTTON};
-      for (int i = 0; i < 2; i++) {
-        bool pressionado = digitalRead(btnPins[i]) == LOW;
-        if (pressionado && !mouseClicando[i])  mouse->mousePress(botoesMouse[i]);
-        if (!pressionado && mouseClicando[i])  mouse->mouseRelease(botoesMouse[i]);
+      const uint8_t botoesMouse[3] = {
+        MOUSE_LOGICAL_LEFT_BUTTON,
+        MOUSE_LOGICAL_RIGHT_BUTTON,
+        MOUSE_LOGICAL_MIDDLE_BUTTON
+      };
+      for (int i = 0; i < 3; i++) {
+        bool pressionado = (digitalRead(btnPins[i]) == LOW);
+        if (pressionado && !mouseClicando[i]) {
+          mouse->mousePress(botoesMouse[i]);
+          atualizarMouse = true;
+        }
+        if (!pressionado && mouseClicando[i]) {
+          mouse->mouseRelease(botoesMouse[i]);
+          atualizarMouse = true;
+        }
         mouseClicando[i] = pressionado;
       }
+
+      // botao 4 pra scroll
+      if (digitalRead(btnPins[3]) == LOW) {
+        mouse->mouseWheel(-1);
+        atualizarMouse = true;
+      }
+
+      if (atualizarMouse) mouse->sendMouseReport();
     }
   }
 
-  atualizarTela(eixoX, eixoY, conectado);
-  delay(20);
+  if (millis() - ultimaAtualizacaoTela >= 100) {
+    atualizarTela(eixoX, eixoY, conectado);
+    ultimaAtualizacaoTela = millis();
+  }
+
+  delay(10);
 }
